@@ -4,14 +4,14 @@ LLMs use deprecated APIs up to 38% of the time — and ruff can't catch it.
 
 `apimirage` is a tiny static checker that finds **hallucinated** and
 **deprecated** API usage in Python code. It parses your file with `ast`,
-collects every call made through an imported name, then verifies each one
-**for real** with `importlib` + `inspect.signature`. Nothing is ever executed —
-imports are only used for existence checks.
+collects calls and attribute accesses through imported names, then verifies each one
+**for real** with `importlib` + `inspect.signature`. Imports execute module
+top-level code; the checker does not call the APIs it inspects.
 
 ```bash
 $ apimirage app.py
 app.py:12: [ghost-api] requests.post_json -- attribute does not exist on the real module -- possibly hallucinated
-app.py:27: [ghost-param] json.dumps(pretty=...) -- keyword argument 'pretty' is not accepted by the real signature
+app.py:27: [ghost-param] os.path.join(bogus=...) -- keyword argument 'bogus' is not accepted by the real signature
 app.py:41: [deprecated] asyncio.coroutine -- API is deprecated: marked with __deprecated__ (PEP 702)
 apimirage: 3 findings in 1 file
 ```
@@ -37,12 +37,21 @@ pip install .
 
 ```bash
 apimirage file.py [more_files.py ...]
-apimirage -f json src/ --quiet
+apimirage -f json src/
+cat app.py | python3 -m apimirage -
+python3 -m apimirage --version
 apimirage --version
 ```
 
-Exit codes: `0` = clean, `1` = findings, `2` = usage error (missing file,
-syntax error).
+Directories are searched recursively for `.py` files in sorted order, skipping
+hidden directories, `__pycache__`, `venv`, and `node_modules`; directory
+symlinks are not followed and duplicate paths are scanned once. Use `-` to
+read source from stdin. JSON output is written to stdout and its summary to
+stderr; `--quiet` suppresses the summary.
+
+Exit codes: `0` = clean, `1` = findings, `2` = input or usage error (including
+missing files, syntax errors, and decoding errors). Readable files are still
+scanned when another file fails.
 
 Finding kinds:
 
@@ -50,7 +59,7 @@ Finding kinds:
 |---|---|
 | `ghost-module` | the imported module cannot be imported at all — likely hallucinated |
 | `ghost-api` | the module is real, but the attribute doesn't exist on it — likely hallucinated |
-| `ghost-param` | the function is real, but the keyword argument isn't in its real signature |
+| `ghost-param` | the real signature rejects a keyword, duplicate argument, or excess positional arguments |
 | `deprecated` | the API advertises deprecation (`__deprecated__` per PEP 702, or a "deprecated" docstring) |
 | `unverifiable` | the import itself raised an unexpected error, so existence couldn't be confirmed |
 
@@ -89,20 +98,32 @@ resolvable through imports, and importing a module does run its top-level code
 version-specific APIs can produce false negatives or positives — see
 Limitations below.
 
+Scopes and shadowing are respected: local parameters and other bindings hide
+imports, closures can see enclosing imports, and methods do not see class-scope
+names. Simple aliases of imports and their attributes are followed. Imports in
+`if TYPE_CHECKING`, `if typing.TYPE_CHECKING`, `if False`, and try bodies
+with an import-error-catching handler are optional; their else and fallback
+branches are checked normally. Calls through available optional imports are
+still checked. Attribute reads, decorators, bases, defaults, and annotations
+are checked as well as calls; assignment and deletion targets are skipped.
+Signature checks cover explicit keywords, excess positional arguments, and
+arguments supplied both positionally and by keyword when introspection permits.
+
 ## Limitations
 
-- Only calls through imported names are checked; dynamic access
-  (`getattr(mod, name)`) and monkeypatched attributes are invisible to it.
+- Dynamic access (`getattr(mod, name)`) and monkeypatched attributes are
+  invisible to the checker.
 - An API that exists in your installed version but not in your deployment
   target (or vice versa) will be judged against what's installed here.
 - Importing a module executes its top-level code. `apimirage` never calls your
   functions, but a module with heavy import-time side effects will run them.
-- `from x import *` and unresolvable local names are skipped, not flagged.
+- Star imports and names made unresolvable by shadowing or multiple bindings
+  are skipped. Missing required arguments are not checked.
 
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests -v   # 15 tests, stdlib only
+python3 -m unittest discover -s tests -v   # 31 tests, stdlib only
 python3 -m build                            # build sdist + wheel
 ```
 
